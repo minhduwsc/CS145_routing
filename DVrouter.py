@@ -25,7 +25,7 @@ class DVrouter(Router):
 
         self.INFINITY = 16
         self.neighbors = {}         # port -> (neighbor_addr, cost)
-        self.neighbor_dvs = {}      # neighbor_addr -> {dst: cost}
+        self.neighbor_dvs = {}      # port -> {dst: cost}
         self.dv = {self.addr: 0}    # distance vector của chính router này
         self.forwarding_table = {}  # dst -> port
 
@@ -35,8 +35,10 @@ class DVrouter(Router):
             vec = {}
             for dst, d in self.dv.items():
                 # Poisoned reverse: nếu đường đến dst đi qua chính hàng xóm này
-                # thì báo cho nó là "không tới được" để tránh count-to-infinity.
-                if self.forwarding_table.get(dst) == port:
+                # (kể cả qua link song song khác) thì báo là "không tới được".
+                best_port = self.forwarding_table.get(dst)
+                best_nbr = self.neighbors.get(best_port, (None, None))[0]
+                if best_nbr == neighbor and dst != neighbor:
                     vec[dst] = self.INFINITY
                 else:
                     vec[dst] = d
@@ -51,11 +53,11 @@ class DVrouter(Router):
         new_dv = {self.addr: 0}
         new_ft = {}
 
-        for port, (neighbor, cost) in self.neighbors.items():
+        for port, (neighbor, cost) in sorted(self.neighbors.items()):
             # Ứng viên 1: đi thẳng tới hàng xóm
             candidates = {neighbor: cost}
             # Ứng viên 2: đi qua hàng xóm tới các đích mà nó báo
-            for dst, d in self.neighbor_dvs.get(neighbor, {}).items():
+            for dst, d in self.neighbor_dvs.get(port, {}).items():
                 if dst == self.addr:
                     continue
                 total = cost + d
@@ -86,14 +88,18 @@ class DVrouter(Router):
             if port not in self.neighbors:
                 return
             neighbor = self.neighbors[port][0]
+            if packet.src_addr != neighbor:
+                return
             received = json.loads(packet.content)
-            if received != self.neighbor_dvs.get(neighbor):
-                self.neighbor_dvs[neighbor] = received
+            if received != self.neighbor_dvs.get(port):
+                self.neighbor_dvs[port] = received
                 if self.recompute():
                     self.broadcast()
 
     def handle_new_link(self, port, endpoint, cost):
         """Handle new link."""
+        if port in self.neighbors and self.neighbors[port][0] != endpoint:
+            self.neighbor_dvs.pop(port, None)
         self.neighbors[port] = (endpoint, cost)
         self.recompute()
         # Luôn broadcast để hàng xóm mới biết vector của mình
@@ -101,10 +107,10 @@ class DVrouter(Router):
 
     def handle_remove_link(self, port):
         """Handle removed link."""
-        if port in self.neighbors:
-            neighbor = self.neighbors[port][0]
-            del self.neighbors[port]
-            self.neighbor_dvs.pop(neighbor, None)
+        if port not in self.neighbors:
+            return
+        del self.neighbors[port]
+        self.neighbor_dvs.pop(port, None)
         if self.recompute():
             self.broadcast()
 
@@ -121,3 +127,4 @@ class DVrouter(Router):
             f"dv={self.dv}\n"
             f"ft={self.forwarding_table}"
         )
+

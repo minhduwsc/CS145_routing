@@ -34,24 +34,40 @@ class LSrouter(Router):
         content = json.dumps({"origin": origin, "seq": seq, "links": links})
         return Packet(Packet.ROUTING, self.addr, dst_addr, content)
 
+    def build_own_links(self):
+        """Tạo map hàng xóm với chi phí nhỏ nhất (hỗ trợ link song song)."""
+        links = {}
+        for _port, (nbr, cost) in sorted(self.neighbors.items()):
+            if nbr not in links or cost < links[nbr]:
+                links[nbr] = cost
+        return links
+
     def update_own_ls(self):
-        """Tăng seq và cập nhật link state của chính mình."""
-        self.seq += 1
-        links = {nbr: cost for (nbr, cost) in self.neighbors.values()}
-        self.lsdb[self.addr] = (self.seq, links)
+        """Tăng seq và cập nhật link state nếu liên kết của mình thay đổi."""
+        links = self.build_own_links()
+        if links != self.lsdb[self.addr][1]:
+            self.seq += 1
+            self.lsdb[self.addr] = (self.seq, links)
+            return True
+        return False
 
     def flood_own_ls(self):
-        """Gửi link state của mình cho mọi hàng xóm."""
+        """Gửi link state hiện tại của mình cho mọi hàng xóm."""
         seq, links = self.lsdb[self.addr]
         for port, (nbr, _cost) in self.neighbors.items():
             self.send(port, self.make_lsp(self.addr, seq, links, nbr))
 
     def recompute(self):
         """Chạy Dijkstra trên lsdb để cập nhật bảng chuyển tiếp."""
-        addr_port = {nbr: port for port, (nbr, _c) in self.neighbors.items()}
+        addr_port = {}
+        addr_cost = {}
+        for port, (nbr, cost) in sorted(self.neighbors.items()):
+            if nbr not in addr_cost or cost < addr_cost[nbr]:
+                addr_cost[nbr] = cost
+                addr_port[nbr] = port
 
         graph = {origin: links for origin, (_s, links) in self.lsdb.items()}
-        graph[self.addr] = {nbr: cost for (nbr, cost) in self.neighbors.values()}
+        graph[self.addr] = addr_cost
 
         dist = {self.addr: 0}
         first_port = {}
@@ -81,6 +97,8 @@ class LSrouter(Router):
                 self.send(out_port, packet)
         else:
             # Gói link state của một router nào đó
+            if port not in self.neighbors:
+                return
             msg = json.loads(packet.content)
             origin = msg["origin"]
             seq = msg["seq"]
@@ -91,20 +109,27 @@ class LSrouter(Router):
             if origin in self.lsdb and seq <= self.lsdb[origin][0]:
                 return  # tin cũ hoặc trùng, bỏ qua
 
+            old_links = self.lsdb[origin][1] if origin in self.lsdb else None
             self.lsdb[origin] = (seq, links)
-            self.recompute()
+            if links != old_links:
+                self.recompute()
 
-            # Flood tiếp cho mọi hàng xóm, trừ port vừa nhận
+            # Flood tiếp cho các hàng xóm khác (tránh gửi ngược về nguồn/cùng hàng xóm)
+            in_nbr = self.neighbors[port][0]
             for p, (nbr, _cost) in self.neighbors.items():
-                if p != port:
+                if p != port and nbr != in_nbr and nbr != origin:
                     self.send(p, self.make_lsp(origin, seq, links, nbr))
 
     def handle_new_link(self, port, endpoint, cost):
         """Handle new link."""
         self.neighbors[port] = (endpoint, cost)
-        self.update_own_ls()
+        changed = self.update_own_ls()
         self.recompute()
-        self.flood_own_ls()
+        if changed:
+            self.flood_own_ls()
+        else:
+            seq, links = self.lsdb[self.addr]
+            self.send(port, self.make_lsp(self.addr, seq, links, endpoint))
 
         # Gửi cho hàng xóm mới toàn bộ lsdb mình đang có
         for origin, (seq, links) in self.lsdb.items():
@@ -113,17 +138,18 @@ class LSrouter(Router):
 
     def handle_remove_link(self, port):
         """Handle removed link."""
-        if port in self.neighbors:
-            del self.neighbors[port]
-        self.update_own_ls()
+        if port not in self.neighbors:
+            return
+        del self.neighbors[port]
+        changed = self.update_own_ls()
         self.recompute()
-        self.flood_own_ls()
+        if changed:
+            self.flood_own_ls()
 
     def handle_time(self, time_ms):
         """Handle current time."""
         if time_ms - self.last_time >= self.heartbeat_time:
             self.last_time = time_ms
-            self.update_own_ls()
             self.flood_own_ls()
 
     def __repr__(self):
