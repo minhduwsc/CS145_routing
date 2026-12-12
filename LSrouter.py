@@ -150,6 +150,9 @@ class LSrouter(Router):
         """Handle current time."""
         if time_ms - self.last_time >= self.heartbeat_time:
             self.last_time = time_ms
+            self.seq += 1
+            links = self.build_own_links()
+            self.lsdb[self.addr] = (self.seq, links)
             self.flood_own_ls()
 
     def __repr__(self):
